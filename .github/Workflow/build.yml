@@ -1,0 +1,586 @@
+name: Build Dragon Mask APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate Project
+        run: |
+          mkdir -p app/src/main/java/com/dragonmask/app
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DragonMask"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.7.2"
+              id("org.jetbrains.kotlin.android") version "2.1.0"
+          }
+          android {
+              namespace = "com.dragonmask.app"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.dragonmask.app"
+                  minSdk = 24
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:allowBackup="true"
+                  android:label="Dragon Mask"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/dragonmask/app/Scanner.kt
+          package com.dragonmask.app
+
+          import android.graphics.Bitmap
+          import android.graphics.Rect
+          import kotlin.math.floor
+          import kotlin.math.roundToInt
+
+          data class Candle(
+              val color: String, val total: Int, val body: Int,
+              val uw: Int, val lw: Int, val own: Int, val opp: Int,
+              val isDoji: Boolean, val isFull: Boolean
+          )
+
+          data class SignalResult(val sig: String, val color: Int, val rule: String, val dbg: String)
+
+          object Scanner {
+              private fun bal(c: Candle): Boolean {
+                  if (c.uw < 3 || c.lw < 3) return false
+                  val rt = c.uw.toFloat() / c.lw.toFloat()
+                  return rt in 0.60f..1.66f
+              }
+
+              private fun evalS(c1: Candle, c2: Candle): Pair<String, String> {
+                  if (c1.color == "NONE" || c2.color == "NONE")
+                      return "NO TRADE" to "২টি ক্যান্ডেল পরিষ্কার পাওয়া যায়নি"
+                  if (c1.color == c2.color && !c1.isDoji && c2.body >= c1.body * 2.35 && c2.body >= c2.total * 0.62) {
+                      return if (c2.color == "GREEN") "DOWN" to "Ch 4.1: অতি-বড় সবুজ (শক্তি ক্ষয় = Reverse)"
+                      else "UP" to "Ch 4.1: অতি-বড় লাল (শক্তি ক্ষয় = Reverse)"
+                  }
+                  if (c1.isFull && c2.isDoji) {
+                      if (c2.uw > c2.lw * 1.7) return "DOWN" to "Ch 4.2: মারুবুজু + ওপরের উইক ডজি"
+                      if (c2.lw > c2.uw * 1.7) return "UP" to "Ch 4.2: মারুবুজু + নিচের উইক ডজি"
+                  }
+                  if (bal(c1) && c1.color != c2.color && c2.isFull && c2.body >= c1.body * 0.8) {
+                      return if (c2.color == "GREEN") "UP" to "নোট ২: সমান উইক + অপজিট সবুজ ফোলার"
+                      else "DOWN" to "নোট ২: সমান উইক + অপজিট লাল ফোলার"
+                  }
+                  if (bal(c1) && bal(c2) && c1.body <= c1.total * 0.30 && c2.body <= c2.total * 0.30)
+                      return "NO TRADE" to "Ch 5.1: ডাবল-উইক যুদ্ধ (No Trade)"
+                  if (c1.isFull && c1.color != c2.color && c2.own > c2.opp * 1.35 && c2.own >= c2.body * 0.22) {
+                      return if (c2.color == "GREEN") "UP" to "নোট ৬: লাল ফোলার + সবুজ নিজের প্রেসার"
+                      else "DOWN" to "নোট ৬: সবুজ ফোলার + লাল নিজের প্রেসার"
+                  }
+                  if (c1.color == c2.color) {
+                      val g = c2.color == "GREEN"
+                      val mx2 = maxOf(c2.uw, c2.lw); val mx1 = maxOf(c1.uw, c1.lw)
+                      if (c2.opp > c2.body * 1.12 || mx2 > c2.body * 1.20)
+                          return if (g) "DOWN" to "Ch 2.2 / নোট ৯: উইক বডির চেয়ে বড় (Reverse)"
+                          else "UP" to "Ch 2.4 / নোট ৯: উইক বডির চেয়ে বড় (Reverse)"
+                      if (c2.opp <= c2.body * 0.28 && c2.own < c2.body)
+                          return (if (g) "UP" else "DOWN") to "নোট ১/৪/৮: নিজের প্রেসার কন্টিনিউ"
+                      if (c1.own > c1.opp * 1.35 && bal(c2) && mx2 < c2.body)
+                          return if (g) "UP" to "নোট ৫: ব্যালেন্স ক্যারি (Buying Continue)"
+                          else "DOWN" to "নোট ৫: ব্যালেন্স ক্যারি (Selling Continue)"
+                      if (mx1 > mx2 && mx2 < c2.body && c2.own >= c2.opp)
+                          return if (g) "UP" to "নোট ৩/৯: উইক পাওয়ার (UP Continue)"
+                          else "DOWN" to "নোট ৩/৯: উইক পাওয়ার (DOWN Continue)"
+                      if (mx1 >= c1.body * 0.5 && c2.isFull)
+                          return (if (g) "UP" else "DOWN") to "নোট ৯: বড় উইক + ফোলার ক্যান্ডেল"
+                  }
+                  if (c1.color != c2.color) {
+                      if (c1.color == "GREEN" && c2.color == "RED" && c1.body > c2.body * 1.35 && c2.lw > c2.uw * 1.35)
+                          return "UP" to "Ch 3.1: বড় সবুজ + ছোট লালে নিচের উইক"
+                      if (c1.color == "RED" && c2.color == "GREEN" && c1.body > c2.body * 1.35 && c2.uw > c2.lw * 1.35)
+                          return "DOWN" to "Ch 3.3: বড় লাল + ছোট সবুজে ওপরের উইক"
+                      if (c1.color == "GREEN" && c2.color == "RED" && c1.uw > c1.lw * 1.3 && c2.uw > c2.lw * 1.3)
+                          return "DOWN" to "Ch 4.3: ডাবল ওপরের উইক কনফার্মেশন"
+                      if (c1.color == "RED" && c2.color == "GREEN" && c1.lw > c1.uw * 1.3 && c2.lw > c2.uw * 1.3)
+                          return "UP" to "ডাবল নিচের উইক কনফার্মেশন"
+                      if (c1.color == "GREEN" && c2.color == "RED" && c2.body >= c1.body * 1.15 && c2.lw <= c2.body * 0.30)
+                          return "DOWN" to "Ch 3.2: দখল বদল (বড় লাল বডি)"
+                      if (c1.color == "RED" && c2.color == "GREEN" && c2.body >= c1.body * 1.15 && c2.uw <= c2.body * 0.30)
+                          return "UP" to "Ch 3.4: দখল বদল (বড় সবুজ বডি)"
+                  }
+                  return "NO TRADE" to "সুস্পষ্ট কোনো সেটআপ মেলেনি (Wait)"
+              }
+
+              private fun pxColor(argb: Int): Int {
+                  val a = (argb ushr 24) and 0xFF
+                  if (a < 40) return 0
+                  val r = (argb ushr 16) and 0xFF
+                  val g = (argb ushr 8) and 0xFF
+                  val b = argb and 0xFF
+                  if (g > 70 && (g - r) >= 24 && (g - b) >= 10) return 1
+                  if (r > 80 && (r - g) >= 28 && (r - b) >= 18) return 2
+                  return 0
+              }
+
+              private fun isEx(x: Int, y: Int, exRects: List<Rect>): Boolean {
+                  for (r in exRects) if (r.contains(x, y)) return true
+                  return false
+              }
+
+              private fun readSeg(pix: IntArray, w: Int, h: Int, skip: BooleanArray, sx: Int, ex: Int, rx: Int, ry: Int, exRects: List<Rect>): Candle {
+                  val rowW = IntArray(h); val rowG = IntArray(h); val rowR = IntArray(h)
+                  var maxW = 0; var peakY = -1
+                  for (y in 0 until h) {
+                      if (skip[y]) continue
+                      var gc = 0; var rc = 0; val off = y * w
+                      for (x in sx..ex) {
+                          if (isEx(rx + x, ry + y, exRects)) continue
+                          when (pxColor(pix[off + x])) { 1 -> gc++; 2 -> rc++ }
+                      }
+                      val tot = gc + rc; rowW[y] = tot; rowG[y] = gc; rowR[y] = rc
+                      if (tot > maxW) { maxW = tot; peakY = y }
+                  }
+                  if (maxW < 2 || peakY < 0) return Candle("NONE", 0, 0, 0, 0, 0, 0, false, false)
+                  var minY = peakY; var maxY = peakY; var gap = 0
+                  for (y1 in peakY - 1 downTo 0) { if (rowW[y1] > 0) { minY = y1; gap = 0 } else if (++gap > 2) break }
+                  gap = 0
+                  for (y2 in peakY + 1 until h) { if (rowW[y2] > 0) { maxY = y2; gap = 0 } else if (++gap > 2) break }
+                  var gSum = 0; var rSum = 0
+                  for (yy in minY..maxY) { gSum += rowG[yy]; rSum += rowR[yy] }
+                  if (gSum + rSum < 10) return Candle("NONE", 0, 0, 0, 0, 0, 0, false, false)
+                  val col = if (gSum >= rSum) "GREEN" else "RED"
+                  val th = maxOf(3, floor(maxW * 0.55).toInt())
+                  var bTop = -1; var bBot = -1
+                  for (k in minY..maxY) if (rowW[k] >= th) { if (bTop < 0) bTop = k; bBot = k }
+                  if (bTop < 0) { bTop = (minY + maxY) / 2; bBot = bTop + 1 }
+                  val totH = maxY - minY + 1; val bodyH = maxOf(1, bBot - bTop + 1)
+                  val uw = maxOf(0, bTop - minY); val lw = maxOf(0, maxY - bBot)
+                  val own = if (col == "GREEN") lw else uw; val opp = if (col == "GREEN") uw else lw
+                  val isDoji = bodyH <= totH * 0.18; val isFull = !isDoji && bodyH >= totH * 0.74
+                  return Candle(col, totH, bodyH, uw, lw, own, opp, isDoji, isFull)
+              }
+
+              fun scan(bmp: Bitmap, mode: String, exRects: List<Rect>): SignalResult {
+                  val bw = bmp.width; val bh = bmp.height
+                  val rx = (bw * 0.04f).roundToInt().coerceIn(0, bw - 40)
+                  val ry = (bh * 0.13f).roundToInt().coerceIn(0, bh - 40)
+                  val rw = maxOf(40, (bw * 0.82f).roundToInt()).coerceAtMost(bw - rx)
+                  val rh = maxOf(40, (bh * 0.68f).roundToInt()).coerceAtMost(bh - ry)
+                  val pix = IntArray(rw * rh); bmp.getPixels(pix, 0, rw, rx, ry, rw, rh)
+                  val skip = BooleanArray(rh); val colC = IntArray(rw)
+                  for (y in 0 until rh) {
+                      var rc = 0; val off = y * rw
+                      for (x in 0 until rw) if (!isEx(rx + x, ry + y, exRects) && pxColor(pix[off + x]) > 0) rc++
+                      if (rc > rw * 0.35f) skip[y] = true
+                  }
+                  for (x in 0 until rw) {
+                      var cc = 0
+                      for (y in 0 until rh) if (!skip[y] && !isEx(rx + x, ry + y, exRects) && pxColor(pix[y * rw + x]) > 0) cc++
+                      colC[x] = cc
+                  }
+                  val segs = ArrayList<Pair<Int, Int>>(); var inS = false; var s0 = 0; var pxSum = 0
+                  val maxSegW = maxOf(90, (rw * 0.25f).roundToInt())
+                  for (x in 0 until rw) {
+                      if (colC[x] >= 2) { if (!inS) { inS = true; s0 = x; pxSum = 0 }; pxSum += colC[x] }
+                      else if (inS) { val sw = x - s0; if (sw in 3..maxSegW && pxSum >= 12) segs.add(s0 to (x - 1)); inS = false }
+                  }
+                  if (inS) { val sw = rw - s0; if (sw in 3..maxSegW && pxSum >= 12) segs.add(s0 to (rw - 1)) }
+                  if (segs.size < 2) return SignalResult("WAIT", 0xFFFFCA28.toInt(), "পর্যাপ্ত ক্যান্ডেল পাওয়া যায়নি (জুম ঠিক করুন)", "Detected: ${segs.size}")
+                  val cand = ArrayList<Candle>()
+                  for (seg in segs) { val cm = readSeg(pix, rw, rh, skip, seg.first, seg.second, rx, ry, exRects); if (cm.color != "NONE" && cm.total >= 7) cand.add(cm) }
+                  if (cand.size < 2) return SignalResult("WAIT", 0xFFFFCA28.toInt(), "২টি পূর্ণ ক্যান্ডেল চেনা যায়নি", "Candles: ${cand.size}")
+                  var i1 = cand.size - 2; var i2 = cand.size - 1
+                  if (cand.size >= 3) {
+                      if (mode == "SKIP") { i1 = cand.size - 3; i2 = cand.size - 2 }
+                      else if (mode == "AUTO") {
+                          val last = cand.last(); val avgH = (cand[cand.size - 2].total + cand[cand.size - 3].total) / 2.0
+                          if (last.total < avgH * 0.52 || last.body <= 4) { i1 = cand.size - 3; i2 = cand.size - 2 }
+                      }
+                  }
+                  val c1 = cand[i1]; val c2 = cand[i2]
+                  val (sig, rule) = evalS(c1, c2)
+                  val col = when (sig) { "UP" -> 0xFF00E676.toInt(); "DOWN" -> 0xFFFF5252.toInt(); else -> 0xFFFFCA28.toInt() }
+                  return SignalResult(sig, col, rule, "C1:${c1.color}(B${c1.body} U${c1.uw} L${c1.lw}) | C2:${c2.color}(B${c2.body} U${c2.uw} L${c2.lw}) [${cand.size}C]")
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/dragonmask/app/OverlayService.kt
+          package com.dragonmask.app
+
+          import android.animation.ValueAnimator
+          import android.annotation.SuppressLint
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.Image
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.util.DisplayMetrics
+          import android.view.*
+          import android.view.animation.LinearInterpolator
+          import android.widget.*
+          import java.util.concurrent.atomic.AtomicBoolean
+          import kotlin.math.abs
+
+          class RadarView(ctx: Context) : View(ctx) {
+              private val d = ctx.resources.displayMetrics.density
+              private val ringP = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2f * d; color = 0xA600E676.toInt() }
+              private val inP = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.5f * d; color = 0x4000E676 }
+              private val swpP = Paint(Paint.ANTI_ALIAS_FLAG)
+              private var angle = 0f; private var sweeping = false
+              private val anim = ValueAnimator.ofFloat(0f, 360f).apply {
+                  duration = 900L; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
+                  addUpdateListener { angle = it.animatedValue as Float; invalidate() }
+              }
+              fun startSweep() { sweeping = true; if (!anim.isRunning) anim.start() }
+              fun stopSweep() { sweeping = false; anim.cancel(); invalidate() }
+              override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+                  swpP.shader = SweepGradient(w / 2f, h / 2f, intArrayOf(0x9900E676.toInt(), 0x0000E676, 0x0000E676), floatArrayOf(0f, 0.21f, 1f))
+              }
+              override fun onDraw(c: Canvas) {
+                  val cx = width / 2f; val cy = height / 2f; val r = minOf(cx, cy) - 2f * d
+                  if (sweeping) { c.save(); c.rotate(angle, cx, cy); c.drawCircle(cx, cy, r, swpP); c.restore() }
+                  c.drawCircle(cx, cy, 24f * d, inP); c.drawCircle(cx, cy, r, ringP)
+              }
+          }
+
+          class OverlayService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var btn: TextView; private lateinit var pan: LinearLayout; private lateinit var hdr: LinearLayout
+              private lateinit var cls: TextView; private lateinit var st: TextView; private lateinit var radar: RadarView
+              private lateinit var sig: TextView; private lateinit var rl: TextView; private lateinit var dbg: TextView
+              private lateinit var scn: TextView; private lateinit var mdBtn: TextView
+              private var proj: MediaProjection? = null; private var vd: VirtualDisplay? = null; private var reader: ImageReader? = null
+              private val mainH = Handler(Looper.getMainLooper())
+              private lateinit var capThread: HandlerThread; private lateinit var capH: Handler
+              private var rawW = 1080; private var rawH = 2400; private var capW = 360; private var capH = 800
+              private val wantFrame = AtomicBoolean(false); private val modes = arrayOf("AUTO", "SKIP", "LAST2"); private var mIdx = 0
+              private var d = 1f
+
+              private val projCb = object : MediaProjection.Callback() { override fun onStop() { mainH.post { stopSelf() } } }
+              override fun onBind(intent: Intent?): IBinder? = null
+              private fun dp(v: Float) = (v * d).toInt()
+              private fun box(fill: Int, stroke: Int = 0, sw: Float = 0f, rad: Float = 999f) = GradientDrawable().apply {
+                  setColor(fill); cornerRadius = rad * d; if (stroke != 0) setStroke(dp(sw), stroke)
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  d = resources.displayMetrics.density
+                  capThread = HandlerThread("dm-cap").apply { start() }; capH = Handler(capThread.looper)
+                  if (Build.VERSION.SDK_INT >= 30) { val b = wm.currentWindowMetrics.bounds; rawW = b.width(); rawH = b.height() }
+                  else { val dm = DisplayMetrics(); @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(dm); rawW = dm.widthPixels; rawH = dm.heightPixels }
+                  capW = maxOf(360, (rawW / d).toInt()); capH = maxOf(640, (rawH / d).toInt())
+
+                  btn = TextView(this).apply {
+                      text = "DRAGON\nMASK"; textSize = 10f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
+                      gravity = Gravity.CENTER; elevation = 12f * d
+                      background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(0xFF00E676.toInt(), 0xFF008E46.toInt())).apply {
+                          gradientType = GradientDrawable.RADIAL_GRADIENT; gradientRadius = 36f * d
+                          cornerRadius = 999f * d; setStroke(dp(2.5f), 0xFFB9F6CA.toInt())
+                      }
+                  }
+                  pan = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setPadding(dp(12f), dp(10f), dp(12f), dp(12f))
+                      background = box(0xF20B141A.toInt(), 0xFF00E676.toInt(), 1.5f, 14f); visibility = View.GONE; elevation = 16f * d
+                  }
+                  hdr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(6f)) }
+                  cls = TextView(this).apply { text = "X"; textSize = 12f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; background = box(0xFFD50000.toInt(), rad = 6f) }
+                  hdr.addView(TextView(this).apply { text = "DRAGON MASK"; textSize = 13f; setTextColor(0xFF00E676.toInt()); typeface = Typeface.DEFAULT_BOLD }, LinearLayout.LayoutParams(0, -2, 1f))
+                  hdr.addView(cls, LinearLayout.LayoutParams(dp(24f), dp(24f)))
+                  st = TextView(this).apply { text = "READY TO SCAN"; textSize = 11f; setTextColor(0xFF80CBC4.toInt()); gravity = Gravity.CENTER; setPadding(0, dp(4f), 0, dp(8f)) }
+                  radar = RadarView(this)
+                  sig = TextView(this).apply { text = "--"; textSize = 22f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER }
+                  rl = TextView(this).apply { text = "চার্ট জুম করে বাটনে ট্যাপ করুন"; textSize = 11f; setTextColor(0xFFE2E8F0.toInt()); gravity = Gravity.CENTER; setPadding(0, dp(4f), 0, dp(4f)) }
+                  dbg = TextView(this).apply { text = ""; textSize = 9.5f; setTextColor(0xFF94A3B8.toInt()); gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(8f)) }
+                  scn = TextView(this).apply { text = "SCAN"; textSize = 11.5f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; background = box(0xFF00C853.toInt(), rad = 7f); setPadding(0, dp(8f), 0, dp(8f)) }
+                  mdBtn = TextView(this).apply { text = "MODE: AUTO"; textSize = 11f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; background = box(0xFF1E293B.toInt(), rad = 7f); setPadding(0, dp(8f), 0, dp(8f)) }
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row.addView(scn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6f) })
+                  row.addView(mdBtn, LinearLayout.LayoutParams(dp(88f), -2))
+                  pan.addView(hdr); pan.addView(View(this).apply { setBackgroundColor(0x4000E676) }, LinearLayout.LayoutParams(-1, dp(1f)))
+                  pan.addView(st); pan.addView(radar, LinearLayout.LayoutParams(dp(82f), dp(82f)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(8f) })
+                  pan.addView(sig); pan.addView(rl); pan.addView(dbg); pan.addView(row)
+
+                  val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+                  val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                  val btnLp = WindowManager.LayoutParams(dp(64f), dp(64f), type, flags, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = dp(16f); y = dp(78f) }
+                  val panLp = WindowManager.LayoutParams(dp(252f), -2, type, flags, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = dp(16f); y = dp(152f) }
+                  wm.addView(btn, btnLp); wm.addView(pan, panLp)
+
+                  drag(btn, btn, btnLp) { val op = pan.visibility == View.VISIBLE; pan.visibility = if (op) View.GONE else View.VISIBLE; if (!op) runScan() }
+                  drag(hdr, pan, panLp, null)
+                  cls.setOnClickListener { pan.visibility = View.GONE }
+                  scn.setOnClickListener { runScan() }
+                  mdBtn.setOnClickListener { mIdx = (mIdx + 1) % 3; mdBtn.text = "MODE: ${modes[mIdx]}" }
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              private fun drag(h: View, t: View, lp: WindowManager.LayoutParams, tap: (() -> Unit)?) {
+                  var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var mv = false
+                  h.setOnTouchListener { _, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = ev.rawX; sy = ev.rawY; ox = lp.x; oy = lp.y; mv = false; true }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = (ev.rawX - sx).toInt(); val dy = (ev.rawY - sy).toInt()
+                              if (abs(dx) > 6 * d || abs(dy) > 6 * d) { mv = true; lp.x = (ox + dx).coerceIn(2, rawW - dp(40f)); lp.y = (oy + dy).coerceIn(dp(24f), rawH - dp(40f)); wm.updateViewLayout(t, lp) }
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> { if (!mv) tap?.invoke(); true }
+                          else -> false
+                      }
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  startFg()
+                  if (proj == null && intent != null) {
+                      val rc = intent.getIntExtra("rc", Activity.RESULT_CANCELED)
+                      val data: Intent? = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra("data", Intent::class.java) else @Suppress("DEPRECATION") intent.getParcelableExtra("data")
+                      if (rc == Activity.RESULT_OK && data != null) {
+                          val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                          proj = mgr.getMediaProjection(rc, data)?.apply { registerCallback(projCb, mainH); setupCapture(this) }
+                      }
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun startFg() {
+                  val ch = "dm_ch"
+                  if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(ch, "Dragon Mask", NotificationManager.IMPORTANCE_LOW))
+                  val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, ch) else @Suppress("DEPRECATION") Notification.Builder(this)
+                  val n = b.setContentTitle("DRAGON MASK চালু আছে").setContentText("ফ্লোটিং বাবলে ট্যাপ করে স্ক্যান করুন").setSmallIcon(android.R.drawable.ic_menu_compass).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(101, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) else startForeground(101, n)
+              }
+
+              private fun exRects(): List<Rect> {
+                  val sx = capW.toFloat() / rawW; val sy = capH.toFloat() / rawH; val list = ArrayList<Rect>()
+                  for (v in listOf(btn, pan)) if (v.visibility == View.VISIBLE && v.width > 0) {
+                      val loc = IntArray(2); v.getLocationOnScreen(loc)
+                      list.add(Rect((loc[0] * sx).toInt(), (loc[1] * sy).toInt(), ((loc[0] + v.width) * sx).toInt(), ((loc[1] + v.height) * sy).toInt()))
+                  }
+                  return list
+              }
+
+              private fun setupCapture(mp: MediaProjection) {
+                  reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2).apply {
+                      setOnImageAvailableListener({ r ->
+                          val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                          if (wantFrame.compareAndSet(true, false)) {
+                              val bmp = toBitmap(img); img.close()
+                              val res = Scanner.scan(bmp, modes[mIdx], exRects()); bmp.recycle()
+                              mainH.post { showRes(res) }
+                          } else img.close()
+                      }, capH)
+                  }
+                  vd = mp.createVirtualDisplay("dm-vd", capW, capH, resources.displayMetrics.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, capH)
+              }
+
+              private fun toBitmap(img: Image): Bitmap {
+                  val p = img.planes[0]; val pad = p.rowStride - p.pixelStride * capW
+                  val tmp = Bitmap.createBitmap(capW + pad / p.pixelStride, capH, Bitmap.Config.ARGB_8888)
+                  tmp.copyPixelsFromBuffer(p.buffer); if (pad == 0) return tmp
+                  val crop = Bitmap.createBitmap(tmp, 0, 0, capW, capH); tmp.recycle(); return crop
+              }
+
+              private fun runScan() {
+                  st.text = "SCANNING..."; st.setTextColor(0xFF00E676.toInt()); sig.text = "..."; sig.setTextColor(0xFFFFEB3B.toInt()); radar.startSweep()
+                  mainH.postDelayed({
+                      if (proj == null) { showRes(SignalResult("NO PERM", 0xFFFF5252.toInt(), "আগে অ্যাপ থেকে Start চাপুন", "")); return@postDelayed }
+                      wantFrame.set(true); radar.invalidate()
+                      mainH.postDelayed({ if (wantFrame.compareAndSet(true, false)) showRes(SignalResult("WAIT", 0xFFFFCA28.toInt(), "স্ক্রিন ফ্রেম পাওয়া যায়নি, আবার SCAN দিন", "")) }, 600L)
+                  }, 750L)
+              }
+
+              private fun showRes(res: SignalResult) { radar.stopSweep(); st.text = "SCAN COMPLETE"; sig.text = res.sig; sig.setTextColor(res.color); rl.text = res.rule; dbg.text = res.dbg }
+
+              override fun onDestroy() {
+                  wantFrame.set(false)
+                  try { wm.removeView(btn) } catch (_: Exception) {}
+                  try { wm.removeView(pan) } catch (_: Exception) {}
+                  vd?.release(); reader?.close(); proj?.unregisterCallback(projCb); proj?.stop(); capThread.quitSafely(); super.onDestroy()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/dragonmask/app/MainActivity.kt
+          package com.dragonmask.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              private val REQ_CAP = 1001; private val REQ_NOTIF = 1002
+              private lateinit var permBtn: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val d = resources.displayMetrics.density
+                  fun dp(v: Float) = (v * d).toInt()
+                  fun pill(c: Int) = GradientDrawable().apply { setColor(c); cornerRadius = 10f * d }
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                      setBackgroundColor(0xFF0B141A.toInt()); setPadding(dp(24f), dp(24f), dp(24f), dp(24f))
+                  }
+                  val title = TextView(this).apply {
+                      text = "DRAGON MASK"; textSize = 26f; setTextColor(0xFF00E676.toInt())
+                      typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                  }
+                  val sub = TextView(this).apply {
+                      text = "মেসেঞ্জারের মতো ফ্লোটিং চার্ট স্ক্যানার\n(চালু করে আপনার ব্রোকার অ্যাপে চলে যান)"
+                      textSize = 13f; setTextColor(0xFFCBD5E1.toInt()); gravity = Gravity.CENTER; setPadding(0, dp(8f), 0, dp(28f))
+                  }
+                  permBtn = TextView(this).apply {
+                      textSize = 15f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                      setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+                      setOnClickListener {
+                          if (!Settings.canDrawOverlays(this@MainActivity)) {
+                              startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                          }
+                      }
+                  }
+                  val startBtn = TextView(this).apply {
+                      text = "২. ফ্লোটিং বাবল চালু করুন"; textSize = 15f; setTextColor(Color.WHITE)
+                      typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                      background = pill(0xFF00C853.toInt()); setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+                      setOnClickListener { launchCapture() }
+                  }
+                  val stopBtn = TextView(this).apply {
+                      text = "ফ্লোটিং বাবল বন্ধ করুন"; textSize = 14f; setTextColor(Color.WHITE)
+                      typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                      background = pill(0xFFD50000.toInt()); setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
+                      setOnClickListener {
+                          stopService(Intent(this@MainActivity, OverlayService::class.java))
+                          Toast.makeText(this@MainActivity, "বন্ধ করা হয়েছে", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  root.addView(title); root.addView(sub)
+                  root.addView(permBtn, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12f) })
+                  root.addView(startBtn, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12f) })
+                  root.addView(stopBtn, LinearLayout.LayoutParams(-1, -2))
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val ok = Settings.canDrawOverlays(this)
+                  permBtn.text = if (ok) "১. Overlay পারমিশন: OK ✓" else "১. Overlay পারমিশন দিন (ট্যাপ করুন)"
+                  permBtn.background = GradientDrawable().apply {
+                      setColor(if (ok) 0xFF1E293B.toInt() else 0xFFFF9800.toInt())
+                      cornerRadius = 10f * resources.displayMetrics.density
+                  }
+              }
+
+              private fun launchCapture() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "আগে ১ নম্বর বাটনে ট্যাপ করে Overlay পারমিশন দিন", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF); return
+                  }
+                  val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  @Suppress("DEPRECATION") startActivityForResult(mgr.createScreenCaptureIntent(), REQ_CAP)
+              }
+
+              override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, gr: IntArray) {
+                  super.onRequestPermissionsResult(rc, p, gr); if (rc == REQ_NOTIF) launchCapture()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == REQ_CAP && resultCode == RESULT_OK && data != null) {
+                      val svc = Intent(this, OverlayService::class.java).apply { putExtra("rc", resultCode); putExtra("data", data) }
+                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
+                      moveTaskToBack(true)
+                  }
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon -Dorg.gradle.jvmargs=-Xmx2048m
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DragonMask-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
