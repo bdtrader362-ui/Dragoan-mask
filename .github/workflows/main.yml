@@ -307,7 +307,7 @@ jobs:
               private lateinit var scn: TextView; private lateinit var mdBtn: TextView
               private var proj: MediaProjection? = null; private var vd: VirtualDisplay? = null; private var reader: ImageReader? = null
               private val mainH = Handler(Looper.getMainLooper())
-              private lateinit var capThread: HandlerThread; private lateinit var capH: Handler
+              private lateinit var capThread: HandlerThread; private lateinit var capHandler: Handler
               private var rawW = 1080; private var rawH = 2400; private var capW = 360; private var capH = 800
               private val wantFrame = AtomicBoolean(false); private val modes = arrayOf("AUTO", "SKIP", "LAST2"); private var mIdx = 0
               private var d = 1f
@@ -323,7 +323,7 @@ jobs:
                   super.onCreate()
                   wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
                   d = resources.displayMetrics.density
-                  capThread = HandlerThread("dm-cap").apply { start() }; capH = Handler(capThread.looper)
+                  capThread = HandlerThread("dm-cap").apply { start() }; capHandler = Handler(capThread.looper)
                   if (Build.VERSION.SDK_INT >= 30) { val b = wm.currentWindowMetrics.bounds; rawW = b.width(); rawH = b.height() }
                   else { val dm = DisplayMetrics(); @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(dm); rawW = dm.widthPixels; rawH = dm.heightPixels }
                   capW = maxOf(360, (rawW / d).toInt()); capH = maxOf(640, (rawH / d).toInt())
@@ -427,9 +427,9 @@ jobs:
                               val res = Scanner.scan(bmp, modes[mIdx], exRects()); bmp.recycle()
                               mainH.post { showRes(res) }
                           } else img.close()
-                      }, capH)
+                      }, capHandler)
                   }
-                  vd = mp.createVirtualDisplay("dm-vd", capW, capH, resources.displayMetrics.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, capH)
+                  vd = mp.createVirtualDisplay("dm-vd", capW, capH, resources.displayMetrics.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, capHandler)
               }
 
               private fun toBitmap(img: Image): Bitmap {
